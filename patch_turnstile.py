@@ -166,7 +166,10 @@ def _human_click_widget(drv, rounds=3):
 
 def _install_driver_hook(drv):
     global _PATCHED
-    if _PATCHED or drv is None:
+    if _PATCHED:
+        return
+    if drv is None:
+        _log("[patch] driver 尚未创建，稍后在 __enter__ 再挂")
         return
     try:
         cls = type(drv)
@@ -231,6 +234,22 @@ def _install():
         SBO.__init__ = _patched_init
     except Exception:
         pass
+
+    # 关键：UC 模式里 driver 是在 __enter__（setUp）里创建的，这里再挂一次
+    try:
+        orig_enter = SBO.__enter__
+
+        def _patched_enter(self, *a, **kw):
+            r = orig_enter(self, *a, **kw)
+            global _SB
+            _SB = self
+            _install_driver_hook(getattr(self, "driver", None))
+            return r
+
+        SBO.__enter__ = _patched_enter
+        _log("[patch] 已挂 __enter__ 钩子")
+    except Exception as e:
+        _log("[patch] __enter__ 钩子不可用: " + str(e)[:120])
 
 
 _install()
