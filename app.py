@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
+import patch_turnstile  # 续期弹窗 Turnstile 真人鼠标补丁
 
 import os, re, sys, time, random, shutil, requests, subprocess,ctypes
 from seleniumbase import SB
