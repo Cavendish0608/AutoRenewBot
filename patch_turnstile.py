@@ -2,23 +2,24 @@
 """续期弹窗 Turnstile 的"真人鼠标"补丁（运行期注入，不改 app.py 主逻辑）。
 
 用法：app.py 顶部 `import patch_turnstile` 即生效。
-做的事：
-1) 捕获 SB 实例；
-2) 起一个守护线程，按真人节奏（缓动移动 + 悬停 + 微抖动）点击续期弹窗里的
-   Turnstile 复选框，多个候选点位轮着试；
-3) 每次点击前打印现场诊断：控件位置、该坐标上真正的顶层元素
-   （elementFromPoint）、它的 z-index / pointer-events / opacity，
-   用来判断是不是有透明遮罩挡住了点击；
-4) 一旦拿到 token 就停手，把控制权交回 app.py 的原有流程。
 
-线程只在"控件已渲染且 token 为空持续 12 秒以上"时才动手，避免和 app.py
-自带的 4 种点击方式抢同一时刻。
+原理
+----
+app.py 里点验证框的第一种方式就是 `driver.uc_gui_click_captcha()`。
+本模块在 SB 实例创建后，把该 driver 类上的 `uc_gui_click_captcha` 换成自己的实现：
+
+- 登录页（没有 dialog）→ 原样调用 SeleniumBase 的实现，保持已验证可用；
+- 续期弹窗（有 dialog）→ 换成"真人鼠标"多点位点击：
+  缓动移动 + 悬停 + 微抖动，按复选框附近的多个候选点位轮着点，
+  每次点完立刻看 cf-turnstile-response 里有没有 token。
+
+之所以放在主线程（而不是后台线程）：UC 模式下 chromedriver 会话不是线程安全的，
+子线程调用 execute_script 会静默失败，拿不到页面状态。
 """
 
 import sys
 import time
 import random
-import threading
 
 for _s in (sys.stdout, sys.stderr):
     try:
@@ -32,15 +33,15 @@ def _log(msg):
         print(msg, flush=True)
     except Exception:
         try:
-            print(msg.encode("ascii", "replace").decode("ascii"), flush=True)
+            print(str(msg).encode("ascii", "replace").decode("ascii"), flush=True)
         except Exception:
             pass
 
 
 _SB = None
-_started = False
+_PATCHED = False
 
-# 复选框在图块内的候选点位（相对 wrapRect 左上角，单位 CSS 像素）
+# 复选框在图块内的候选点位（相对 wrapRect 左上角，CSS 像素）
 CANDIDATES = [(26, 34), (44, 34), (62, 34), (26, 24), (26, 44), (150, 34)]
 
 TOKEN_JS = """
@@ -63,7 +64,10 @@ if (!r || r.width < 50) return null;
 return [Math.round(r.x), Math.round(r.y), Math.round(r.width), Math.round(r.height)];
 """
 
-# 在给定视口坐标上查顶层元素（谁挡住了点击）
+DIALOG_JS = """
+return document.querySelector('div[role="dialog"]') !== null;
+"""
+
 HIT_JS = """
 var x = %d, y = %d;
 var el = document.elementFromPoint(x, y);
@@ -87,19 +91,20 @@ return [(window.screenX || 0), (window.screenY || 0),
 IFRAME_COUNT_JS = "return document.querySelectorAll('iframe').length;"
 
 
-def _js(sb, script, default=None):
+def _js(drv, script, default=None, errs=None):
     try:
-        r = sb.execute_script(script)
+        r = drv.execute_script(script)
         return default if r is None else r
-    except Exception:
+    except Exception as e:
+        if errs is not None:
+            errs.append(f"{type(e).__name__}: {e}")
         return default
 
 
-def _screen_offset(sb):
-    """视口坐标 -> 屏幕坐标的偏移量（含 Windows 标题栏/边框高度）"""
-    v = _js(sb, SCREEN_JS, [0, 0, 800, 768, 1])
+def _screen_offset(drv):
+    v = _js(drv, SCREEN_JS, [0, 0, 800, 768, 1])
     try:
-        sx, sy, outer, inner, dpr = (int(v[0]), int(v[1]), int(v[2]), int(v[3]), float(v[4]) or 1.0)
+        sx, sy, outer, inner = int(v[0]), int(v[1]), int(v[2]), int(v[3])
     except Exception:
         sx, sy, outer, inner = 0, 0, 800, 768
     bar = outer - inner
@@ -109,7 +114,6 @@ def _screen_offset(sb):
 
 
 def _human_click(x, y):
-    """缓动移动 + 悬停 + 轻微抖动后点击"""
     import pyautogui
     pyautogui.moveTo(x - random.randint(40, 90), y - random.randint(15, 40), duration=0.18)
     time.sleep(random.uniform(0.10, 0.22))
@@ -118,90 +122,75 @@ def _human_click(x, y):
     pyautogui.moveTo(x + random.randint(-1, 1), y + random.randint(-1, 1), duration=0.08)
     time.sleep(random.uniform(0.05, 0.12))
     pyautogui.click()
-    return True
 
 
-def _worker():
-    global _SB
-    waited = 0
-    while _SB is None:
-        time.sleep(0.5)
-        waited += 0.5
-        if waited in (10.0, 30.0, 60.0, 120.0):
-            _log(f"[patch] 线程存活，仍在等待 SB 实例（已等 {int(waited)}s）")
-    _log("[patch] 真人点击守护已就绪（等待续期弹窗）")
+def _human_click_widget(drv, rounds=3):
+    """在弹窗里的 Turnstile 上做真人点击；拿到 token 即返回 True。"""
+    errs = []
+    rect = _js(drv, WIDGET_JS, None, errs)
+    if not rect:
+        _log("[patch] 未定位到弹窗内的验证框"
+             + ("（err=" + "|".join(errs[:2]) + "）" if errs else ""))
+        return False
 
-    empty_since = None      # token 为空首次被看到的时刻
-    clicks = 0
-    last_click_ts = 0.0
-    diag_printed = 0
+    rx, ry, rw, rh = [int(v) for v in rect]
+    sx, sy = _screen_offset(drv)
+    tok = _js(drv, TOKEN_JS, "")
 
-    while True:
-        time.sleep(1.5)
-        sb = _SB
-        if sb is None:
-            continue
+    _log("[patch] 弹窗验证框 wrap=" + str([rx, ry, rw, rh])
+         + " 屏幕偏移=" + str([sx, sy]) + " token长度=" + str(len(str(tok)))
+         + " iframes=" + str(_js(drv, IFRAME_COUNT_JS, -1)))
 
-        tok = _js(sb, TOKEN_JS, "")
-        if tok:
-            if clicks:
-                _log(f"[patch] ✅ 已拿到 token（长度 {len(str(tok))}），守护线程退出点击")
-                clicks = 0
-            empty_since = None
-            continue
-
-        if empty_since is None:
-            empty_since = time.time()
-        # 给 app.py 自带的方式先试，12 秒后我们才动手
-        if time.time() - empty_since < 12:
-            continue
-
-        rect = _js(sb, WIDGET_JS, None)
-        if not rect:
-            empty_since = None
-            continue
-
-        now = time.time()
-        if now - last_click_ts < random.uniform(6.5, 9.0):
-            continue
-
-        rx, ry, rw, rh = [int(v) for v in rect]
-        ox, oy = CANDIDATES[clicks % len(CANDIDATES)]
+    for i in range(rounds):
+        ox, oy = CANDIDATES[i % len(CANDIDATES)]
         vx, vy = rx + ox, ry + oy
-        sx, sy = _screen_offset(sb)
-
-        if diag_printed < 6:
-            diag_printed += 1
-            hit = _js(sb, HIT_JS % (vx, vy), None)
-            n_ifr = _js(sb, IFRAME_COUNT_JS, -1)
-            _log(f"[patch] 诊断#{diag_printed} wrap={rx},{ry},{rw}x{rh} "
-                 f"点=({vx},{vy}) 顶层元素={hit} iframes={n_ifr} "
-                 f"屏幕偏移=({sx},{sy}) clicks={clicks}")
-
-        clicks += 1
-        last_click_ts = now
-        ok = False
+        hit = _js(drv, HIT_JS % (vx, vy), None)
+        _log("[patch] 诊断#" + str(i + 1) + " 点=(" + str(vx) + "," + str(vy)
+             + ") 顶层元素=" + str(hit))
         try:
             _human_click(vx + sx, vy + sy)
-            ok = True
+            _log("[patch] 真人点击#" + str(i + 1) + " 屏幕("
+                 + str(vx + sx) + "," + str(vy + sy) + ")")
         except Exception as e:
-            _log(f"[patch] pyautogui 点击失败: {type(e).__name__}: {str(e)[:120]}")
-        if ok:
-            _log(f"[patch] 真人鼠标点击 #{clicks} -> 视口({vx},{vy}) 屏幕({vx + sx},{vy + sy})")
-        time.sleep(2.0)
-        if _js(sb, TOKEN_JS, ""):
-            _log("[patch] ✅ token 出现，验证通过")
-        else:
-            _log("[patch] …token 仍为空")
+            _log("[patch] pyautogui 失败: " + type(e).__name__ + ": " + str(e)[:120])
+            return False
+
+        for _ in range(12):     # 最多等 6 秒看 token
+            time.sleep(0.5)
+            if _js(drv, TOKEN_JS, ""):
+                _log("[patch] OK token 出现，验证通过")
+                return True
+        _log("[patch] 第 " + str(i + 1) + " 次点击后 token 仍为空")
+    return False
 
 
-def _spawn():
-    global _started
-    if _started:
+def _install_driver_hook(drv):
+    global _PATCHED
+    if _PATCHED or drv is None:
         return
-    _started = True
-    t = threading.Thread(target=_worker, name="turnstile-human-click", daemon=True)
-    t.start()
+    try:
+        cls = type(drv)
+        orig = getattr(cls, "uc_gui_click_captcha", None)
+        if orig is None:
+            _log("[patch] driver 上没有 uc_gui_click_captcha，跳过接管")
+            return
+
+        def _uc_gui_click_captcha(self, *a, **kw):
+            try:
+                if _js(self, DIALOG_JS, False):
+                    _log("[patch] 命中续期弹窗，改用真人鼠标点击")
+                    if _human_click_widget(self):
+                        return True
+                    _log("[patch] 真人点击未拿到 token，回落到原实现")
+            except Exception as e:
+                _log("[patch] 真人点击异常: " + type(e).__name__ + ": " + str(e)[:120])
+            return orig(self, *a, **kw)
+
+        cls.uc_gui_click_captcha = _uc_gui_click_captcha
+        _PATCHED = True
+        _log("[patch] 已接管 uc_gui_click_captcha（仅弹窗内生效）")
+    except Exception as e:
+        _log("[patch] 接管失败: " + type(e).__name__ + ": " + str(e)[:120])
 
 
 def _install():
@@ -209,44 +198,39 @@ def _install():
         import seleniumbase
         SBO = seleniumbase.SB
     except Exception as e:
-        _log(f"[patch] 导入 seleniumbase 失败，补丁未启用: {e}")
+        _log("[patch] 导入 seleniumbase 失败，补丁未启用: " + str(e))
         return
 
-    _log(f"[patch] SB 类型={type(SBO)}")
-
-    # 1) 最稳的一招：把 seleniumbase.SB 换成工厂函数。
-    #    app.py 的 `from seleniumbase import SB` 在本模块之后执行，
-    #    拿到的是这个工厂，创建实例时必然经过这里。
     def _factory(*a, **kw):
         obj = SBO(*a, **kw)
         global _SB
         _SB = obj
-        _log("[patch] 已拿到 SB 实例，启动真人点击线程")
-        _spawn()
+        try:
+            _install_driver_hook(getattr(obj, "driver", None))
+        except Exception as e:
+            _log("[patch] 取 driver 失败: " + str(e)[:120])
         return obj
 
     try:
         seleniumbase.SB = _factory
         _log("[patch] 已用工厂函数替换 seleniumbase.SB")
     except Exception as e:
-        _log(f"[patch] 替换 seleniumbase.SB 失败: {e}")
+        _log("[patch] 替换 seleniumbase.SB 失败: " + str(e))
+        return
 
-    # 2) 兜底：如果 SB 是普通类，同时挂 __init__
     try:
         orig_init = SBO.__init__
 
-        def patched_init(self, *a, **kw):
+        def _patched_init(self, *a, **kw):
             orig_init(self, *a, **kw)
             global _SB
             if _SB is None:
                 _SB = self
-                _log("[patch] 已通过 __init__ 拿到 SB 实例")
-                _spawn()
+                _install_driver_hook(getattr(self, "driver", None))
 
-        SBO.__init__ = patched_init
-        _log("[patch] 已挂 __init__ 兜底钩子")
-    except Exception as e:
-        _log(f"[patch] __init__ 钩子不可用: {e}")
+        SBO.__init__ = _patched_init
+    except Exception:
+        pass
 
 
 _install()
