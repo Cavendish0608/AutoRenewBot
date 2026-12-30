@@ -40,6 +40,9 @@ def _log(msg):
 
 _SB = None
 _PATCHED = False
+_ENTER_HOOKED = False
+_CREATING = False
+_NO_DRV_LOGS = 0
 
 # 复选框在图块内的候选点位（相对 wrapRect 左上角，CSS 像素）
 CANDIDATES = [(26, 34), (44, 34), (62, 34), (26, 24), (26, 44), (150, 34)]
@@ -165,11 +168,13 @@ def _human_click_widget(drv, rounds=3):
 
 
 def _install_driver_hook(drv):
-    global _PATCHED
+    global _PATCHED, _NO_DRV_LOGS
     if _PATCHED:
         return
     if drv is None:
-        _log("[patch] driver 尚未创建，稍后在 __enter__ 再挂")
+        _NO_DRV_LOGS += 1
+        if _NO_DRV_LOGS <= 2:
+            _log("[patch] driver 尚未创建，等 __enter__ 后挂")
         return
     try:
         cls = type(drv)
@@ -198,8 +203,9 @@ def _install_driver_hook(drv):
 
 def _hook_enter(cls):
     """SB 是工厂函数，返回的实例类上才有 __enter__；在这里补钩子。"""
+    global _ENTER_HOOKED
     try:
-        if getattr(cls, "_patch_enter_by_us", False):
+        if _ENTER_HOOKED or getattr(cls, "_patch_enter_by_us", False):
             return
         orig_enter = cls.__enter__
 
@@ -212,6 +218,7 @@ def _hook_enter(cls):
 
         cls.__enter__ = _patched_enter
         cls._patch_enter_by_us = True
+        _ENTER_HOOKED = True
         _log("[patch] 已挂 " + cls.__name__ + ".__enter__ 钩子")
     except Exception as e:
         _log("[patch] 挂 __enter__ 失败: " + type(e).__name__ + ": " + str(e)[:120])
@@ -226,8 +233,14 @@ def _install():
         return
 
     def _factory(*a, **kw):
-        obj = SBO(*a, **kw)
-        global _SB
+        global _SB, _CREATING
+        if _CREATING:              # SeleniumBase 内部会再次调用 SB，避免递归劫持
+            return SBO(*a, **kw)
+        _CREATING = True
+        try:
+            obj = SBO(*a, **kw)
+        finally:
+            _CREATING = False
         _SB = obj
         _install_driver_hook(getattr(obj, "driver", None))
         _hook_enter(type(obj))
