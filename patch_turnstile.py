@@ -168,37 +168,58 @@ def _human_click_widget(drv, rounds=3):
 
 
 def _install_driver_hook(drv):
-    global _PATCHED, _NO_DRV_LOGS
-    if _PATCHED:
+    """把 driver 实例上的 uc_gui_click_captcha 换成我们的实现。
+
+    UC 方法要等浏览器启动后才挂到 driver 上，所以这个函数会在每次 open() 之后调用。
+    """
+    global _PATCHED
+    if drv is None or getattr(drv, "_patch_uc_ready", False):
         return
-    if drv is None:
-        _NO_DRV_LOGS += 1
-        if _NO_DRV_LOGS <= 2:
-            _log("[patch] driver 尚未创建，等 __enter__ 后挂")
+    orig = getattr(drv, "uc_gui_click_captcha", None)
+    if orig is None:
         return
+
+    def _uc_gui_click_captcha(*a, **kw):
+        try:
+            if _js(drv, DIALOG_JS, False):
+                _log("[patch] 命中续期弹窗，改用真人鼠标点击")
+                if _human_click_widget(drv):
+                    return True
+                _log("[patch] 真人点击未拿到 token，回落到原实现")
+        except Exception as e:
+            _log("[patch] 真人点击异常: " + type(e).__name__ + ": " + str(e)[:120])
+        try:
+            return orig(*a, **kw)
+        except Exception as e:
+            _log("[patch] 原实现也失败: " + type(e).__name__ + ": " + str(e)[:120])
+            return None
+
     try:
-        cls = type(drv)
-        orig = getattr(cls, "uc_gui_click_captcha", None)
-        if orig is None:
-            _log("[patch] driver 上没有 uc_gui_click_captcha，跳过接管")
-            return
-
-        def _uc_gui_click_captcha(self, *a, **kw):
-            try:
-                if _js(self, DIALOG_JS, False):
-                    _log("[patch] 命中续期弹窗，改用真人鼠标点击")
-                    if _human_click_widget(self):
-                        return True
-                    _log("[patch] 真人点击未拿到 token，回落到原实现")
-            except Exception as e:
-                _log("[patch] 真人点击异常: " + type(e).__name__ + ": " + str(e)[:120])
-            return orig(self, *a, **kw)
-
-        cls.uc_gui_click_captcha = _uc_gui_click_captcha
+        drv.uc_gui_click_captcha = _uc_gui_click_captcha
+        drv._patch_uc_ready = True
         _PATCHED = True
-        _log("[patch] 已接管 uc_gui_click_captcha（仅弹窗内生效）")
+        _log("[patch] 已接管 driver.uc_gui_click_captcha")
     except Exception as e:
-        _log("[patch] 接管失败: " + type(e).__name__ + ": " + str(e)[:120])
+        _log("[patch] 挂实例方法失败: " + type(e).__name__ + ": " + str(e)[:120])
+
+
+def _wrap_open(r):
+    """包住 sb.open：浏览器启动后 UC 方法才存在，每次 open 之后再挂一次钩子。"""
+    if getattr(r, "_patch_open_wrapped", False):
+        return
+    orig_open = r.open
+
+    def _open(*a, **kw):
+        res = orig_open(*a, **kw)
+        try:
+            _install_driver_hook(getattr(r, "driver", None))
+        except Exception:
+            pass
+        return res
+
+    r.open = _open
+    r._patch_open_wrapped = True
+    _log("[patch] 已包住 sb.open")
 
 
 def _hook_enter(cls):
@@ -213,12 +234,14 @@ def _hook_enter(cls):
             r = orig_enter(self, *a, **kw)     # 真实 SB 实例是这里吐出来的
             global _SB
             try:
-                drv = getattr(r, "driver", None)
-            except Exception:
-                drv = None
-            if drv is not None:
+                _wrap_open(r)
+            except Exception as e:
+                _log("[patch] 包 open 失败: " + type(e).__name__ + ": " + str(e)[:120])
+            try:
                 _SB = r
-                _install_driver_hook(drv)
+                _install_driver_hook(getattr(r, "driver", None))
+            except Exception:
+                pass
             return r
 
         cls.__enter__ = _patched_enter
