@@ -205,51 +205,56 @@ def _install_driver_hook(drv):
 
 def _wrap_open(r):
     """包住 sb.open：浏览器启动后 UC 方法才存在，每次 open 之后再挂一次钩子。"""
-    if getattr(r, "_patch_open_wrapped", False):
+    if not hasattr(r, "open") or getattr(r, "_patch_open_wrapped", False):
         return
-    orig_open = r.open
-
-    def _open(*a, **kw):
-        res = orig_open(*a, **kw)
-        try:
-            _install_driver_hook(getattr(r, "driver", None))
-        except Exception:
-            pass
-        return res
-
-    r.open = _open
-    r._patch_open_wrapped = True
-    _log("[patch] 已包住 sb.open")
-
-
-def _hook_enter(cls):
-    """SB 是工厂函数，返回的实例类上才有 __enter__；在这里补钩子。"""
-    global _ENTER_HOOKED
     try:
-        if _ENTER_HOOKED or getattr(cls, "_patch_enter_by_us", False):
-            return
-        orig_enter = cls.__enter__
+        orig_open = r.open
 
-        def _patched_enter(self, *a, **kw):
-            r = orig_enter(self, *a, **kw)     # 真实 SB 实例是这里吐出来的
-            global _SB
+        def _open(*a, **kw):
+            res = orig_open(*a, **kw)
             try:
-                _wrap_open(r)
-            except Exception as e:
-                _log("[patch] 包 open 失败: " + type(e).__name__ + ": " + str(e)[:120])
-            try:
-                _SB = r
                 _install_driver_hook(getattr(r, "driver", None))
             except Exception:
                 pass
-            return r
+            return res
 
-        cls.__enter__ = _patched_enter
-        cls._patch_enter_by_us = True
-        _ENTER_HOOKED = True
-        _log("[patch] 已挂 " + cls.__name__ + ".__enter__ 钩子")
+        r.open = _open
+        r._patch_open_wrapped = True
+        _log("[patch] 已包住 sb.open")
     except Exception as e:
-        _log("[patch] 挂 __enter__ 失败: " + type(e).__name__ + ": " + str(e)[:120])
+        _log("[patch] 包 open 失败: " + type(e).__name__ + ": " + str(e)[:120])
+
+
+def _after_enter(r):
+    """拿到真实 SB 实例后：包 open、挂 driver 钩子。"""
+    global _SB
+    _SB = r
+    _wrap_open(r)
+    try:
+        _install_driver_hook(getattr(r, "driver", None))
+    except Exception as e:
+        _log("[patch] 挂 driver 钩子异常: " + type(e).__name__ + ": " + str(e)[:120])
+
+
+class _WrapCM(object):
+    """只包住本模块返回的上下文管理器，不动 contextlib 的公共类。"""
+
+    def __init__(self, cm):
+        self._cm = cm
+
+    def __enter__(self):
+        r = self._cm.__enter__()
+        try:
+            _after_enter(r)
+        except Exception as e:
+            _log("[patch] after_enter 异常: " + type(e).__name__ + ": " + str(e)[:120])
+        return r
+
+    def __exit__(self, *a):
+        return self._cm.__exit__(*a)
+
+    def __getattr__(self, name):
+        return getattr(self._cm, name)
 
 
 def _install():
@@ -261,7 +266,7 @@ def _install():
         return
 
     def _factory(*a, **kw):
-        global _SB, _CREATING
+        global _CREATING
         if _CREATING:              # SeleniumBase 内部会再次调用 SB，避免递归劫持
             return SBO(*a, **kw)
         _CREATING = True
@@ -269,10 +274,7 @@ def _install():
             obj = SBO(*a, **kw)
         finally:
             _CREATING = False
-        _SB = obj
-        _install_driver_hook(getattr(obj, "driver", None))
-        _hook_enter(type(obj))
-        return obj
+        return _WrapCM(obj)
 
     try:
         seleniumbase.SB = _factory
@@ -280,5 +282,6 @@ def _install():
     except Exception as e:
         _log("[patch] 替换 seleniumbase.SB 失败: " + str(e))
         return
+
 
 _install()
