@@ -123,8 +123,12 @@ def _human_click(x, y):
 
 def _worker():
     global _SB
+    waited = 0
     while _SB is None:
         time.sleep(0.5)
+        waited += 0.5
+        if waited in (10.0, 30.0, 60.0, 120.0):
+            _log(f"[patch] 线程存活，仍在等待 SB 实例（已等 {int(waited)}s）")
     _log("[patch] 真人点击守护已就绪（等待续期弹窗）")
 
     empty_since = None      # token 为空首次被看到的时刻
@@ -202,23 +206,47 @@ def _spawn():
 
 def _install():
     try:
-        from seleniumbase import SB
+        import seleniumbase
+        SBO = seleniumbase.SB
     except Exception as e:
         _log(f"[patch] 导入 seleniumbase 失败，补丁未启用: {e}")
         return
+
+    _log(f"[patch] SB 类型={type(SBO)}")
+
+    # 1) 最稳的一招：把 seleniumbase.SB 换成工厂函数。
+    #    app.py 的 `from seleniumbase import SB` 在本模块之后执行，
+    #    拿到的是这个工厂，创建实例时必然经过这里。
+    def _factory(*a, **kw):
+        obj = SBO(*a, **kw)
+        global _SB
+        _SB = obj
+        _log("[patch] 已拿到 SB 实例，启动真人点击线程")
+        _spawn()
+        return obj
+
     try:
-        orig_init = SB.__init__
+        seleniumbase.SB = _factory
+        _log("[patch] 已用工厂函数替换 seleniumbase.SB")
+    except Exception as e:
+        _log(f"[patch] 替换 seleniumbase.SB 失败: {e}")
+
+    # 2) 兜底：如果 SB 是普通类，同时挂 __init__
+    try:
+        orig_init = SBO.__init__
 
         def patched_init(self, *a, **kw):
             orig_init(self, *a, **kw)
             global _SB
-            _SB = self
-            _spawn()
+            if _SB is None:
+                _SB = self
+                _log("[patch] 已通过 __init__ 拿到 SB 实例")
+                _spawn()
 
-        SB.__init__ = patched_init
-        _log("[patch] 已挂载到 SB：续期弹窗将使用真人鼠标点击")
+        SBO.__init__ = patched_init
+        _log("[patch] 已挂 __init__ 兜底钩子")
     except Exception as e:
-        _log(f"[patch] 挂载失败: {e}")
+        _log(f"[patch] __init__ 钩子不可用: {e}")
 
 
 _install()
