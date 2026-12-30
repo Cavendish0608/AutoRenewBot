@@ -196,6 +196,27 @@ def _install_driver_hook(drv):
         _log("[patch] 接管失败: " + type(e).__name__ + ": " + str(e)[:120])
 
 
+def _hook_enter(cls):
+    """SB 是工厂函数，返回的实例类上才有 __enter__；在这里补钩子。"""
+    try:
+        if getattr(cls, "_patch_enter_by_us", False):
+            return
+        orig_enter = cls.__enter__
+
+        def _patched_enter(self, *a, **kw):
+            r = orig_enter(self, *a, **kw)
+            global _SB
+            _SB = self
+            _install_driver_hook(getattr(self, "driver", None))
+            return r
+
+        cls.__enter__ = _patched_enter
+        cls._patch_enter_by_us = True
+        _log("[patch] 已挂 " + cls.__name__ + ".__enter__ 钩子")
+    except Exception as e:
+        _log("[patch] 挂 __enter__ 失败: " + type(e).__name__ + ": " + str(e)[:120])
+
+
 def _install():
     try:
         import seleniumbase
@@ -208,10 +229,8 @@ def _install():
         obj = SBO(*a, **kw)
         global _SB
         _SB = obj
-        try:
-            _install_driver_hook(getattr(obj, "driver", None))
-        except Exception as e:
-            _log("[patch] 取 driver 失败: " + str(e)[:120])
+        _install_driver_hook(getattr(obj, "driver", None))
+        _hook_enter(type(obj))
         return obj
 
     try:
@@ -220,36 +239,5 @@ def _install():
     except Exception as e:
         _log("[patch] 替换 seleniumbase.SB 失败: " + str(e))
         return
-
-    try:
-        orig_init = SBO.__init__
-
-        def _patched_init(self, *a, **kw):
-            orig_init(self, *a, **kw)
-            global _SB
-            if _SB is None:
-                _SB = self
-                _install_driver_hook(getattr(self, "driver", None))
-
-        SBO.__init__ = _patched_init
-    except Exception:
-        pass
-
-    # 关键：UC 模式里 driver 是在 __enter__（setUp）里创建的，这里再挂一次
-    try:
-        orig_enter = SBO.__enter__
-
-        def _patched_enter(self, *a, **kw):
-            r = orig_enter(self, *a, **kw)
-            global _SB
-            _SB = self
-            _install_driver_hook(getattr(self, "driver", None))
-            return r
-
-        SBO.__enter__ = _patched_enter
-        _log("[patch] 已挂 __enter__ 钩子")
-    except Exception as e:
-        _log("[patch] __enter__ 钩子不可用: " + str(e)[:120])
-
 
 _install()
