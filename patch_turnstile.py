@@ -210,10 +210,15 @@ def _hook_enter(cls):
         orig_enter = cls.__enter__
 
         def _patched_enter(self, *a, **kw):
-            r = orig_enter(self, *a, **kw)
+            r = orig_enter(self, *a, **kw)     # 真实 SB 实例是这里吐出来的
             global _SB
-            _SB = self
-            _install_driver_hook(getattr(self, "driver", None))
+            try:
+                drv = getattr(r, "driver", None)
+            except Exception:
+                drv = None
+            if drv is not None:
+                _SB = r
+                _install_driver_hook(drv)
             return r
 
         cls.__enter__ = _patched_enter
